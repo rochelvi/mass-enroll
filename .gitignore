@@ -1,0 +1,6 @@
+bu.txt
+ji.txt
+logs/*
+__pycache__/
+known_hosts
+ctf-workstation-lockdown.md
