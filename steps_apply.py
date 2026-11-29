@@ -237,10 +237,41 @@ def _vm_exists(r: SSHRunner, vm_name: str) -> bool:
     return (f'"{vm_name}"' in res.stdout)
 
 
+def _kill_stale_downloads(r: SSHRunner) -> None:
+    """Добить curl, оставшийся от прерванного прогона (Ctrl+C не гасит его на станции).
+
+    Фоновый curl живёт через setsid; если не остановить его, новый прогон запустит
+    второй curl в тот же файл, и архив получится битым (sha256 не совпадёт).
+    """
+    pat = shlex.quote("ctf-image/image.archive")
+    script = f"""
+found=0
+if pgrep -u ctf -f -- {pat} >/dev/null 2>&1; then
+  found=1
+  pkill -TERM -u ctf -f -- {pat} >/dev/null 2>&1 || true
+  for i in $(seq 1 20); do pgrep -u ctf -f -- {pat} >/dev/null 2>&1 || break; sleep 0.5; done
+  pkill -KILL -u ctf -f -- {pat} >/dev/null 2>&1 || true
+  sleep 0.5
+  # файл мог уже испортиться от двух писателей — начинаем с нуля
+  rm -f {shlex.quote(ARCHIVE)}
+fi
+pgrep -u ctf -f -- {pat} >/dev/null 2>&1 && echo STILL_RUNNING || echo "STALE_DL=$found"
+"""
+    res = r.sudo(script, timeout=60)
+    if r.dry_run:
+        return
+    if "STILL_RUNNING" in res.stdout:
+        raise StepFailed("vm", "на станции висит загрузка от прошлого прогона, и её не удалось остановить")
+    if "STALE_DL=1" in res.stdout:
+        r.logger.note("найдена незавершённая загрузка от прерванного прогона — остановлена, "
+                      "архив удалён, качаю заново")
+
+
 def _download_image(r: SSHRunner, ctx: ApplyCtx) -> None:
     url = shlex.quote(ctx.image_url)
     dldir = shlex.quote(DL_DIR)
     rcfile = f"{DL_DIR}/.dl_rc"
+    _kill_stale_downloads(r)
     r.sudo_as_ctf(f"mkdir -p {dldir}; rm -f {shlex.quote(rcfile)}")
 
     # файл в кэше докачивается, только если он от того же образа (та же sha256);
@@ -281,7 +312,8 @@ def _download_image(r: SSHRunner, ctx: ApplyCtx) -> None:
         rc = _run_curl_download(r, ctx, url, total, False, rcfile, t0)
 
     if not r.dry_run and rc != "0":
-        raise StepFailed("vm", f"curl завершился с кодом {rc} (загрузка образа)")
+        err = r.sudo_as_ctf(f"tail -n 3 {dldir}/.dl_log 2>/dev/null | tr '\\n' ' '").stdout.strip()
+        raise StepFailed("vm", f"curl завершился с кодом {rc} (загрузка образа): {err[:300]}")
 
     elapsed = time.monotonic() - t0
     if not r.dry_run:
@@ -350,18 +382,23 @@ def _run_curl_download(r: SSHRunner, ctx: ApplyCtx, url: str, total: int,
         time.sleep(2 if ctx.show_progress else 5)
 
 
-def _verify_sha(r: SSHRunner, ctx: ApplyCtx) -> None:
+def _verify_sha(r: SSHRunner, ctx: ApplyCtx, *, last: bool = True) -> bool:
+    """Сверить sha256. При несовпадении архив удаляется; last=True -> StepFailed."""
     res = r.sudo_as_ctf(f"sha256sum {shlex.quote(ARCHIVE)} | awk '{{print $1}}'", timeout=600)
     if r.dry_run:
-        return
+        return True
     actual = res.stdout.strip().lower()
     expected = ctx.image_sha256.strip().lower()
     if actual != expected:
         # не распаковывать: убрать архив
         r.sudo_as_ctf(f"rm -f {shlex.quote(ARCHIVE)}")
-        raise StepFailed("vm", f"sha256 не совпал (ожидалось {expected[:16]}…, "
-                               f"получено {actual[:16]}…) — архив удалён")
+        msg = f"sha256 не совпал (ожидалось {expected[:16]}…, получено {actual[:16]}…) — архив удалён"
+        if last:
+            raise StepFailed("vm", msg)
+        r.logger.note(f"ПРЕДУПРЕЖДЕНИЕ: {msg}; повторная загрузка с нуля")
+        return False
     r.logger.note("sha256 образа совпал")
+    return True
 
 
 # Распаковщики по формату, в порядке предпочтения. Формат определяется по
@@ -520,7 +557,10 @@ def setup_vm(r: SSHRunner, ctx: ApplyCtx) -> bool:
         r.logger.note(f"ВМ {ctx.vm_name} уже есть у ctf — загрузка/распаковка/регистрация пропущены")
     else:
         _download_image(r, ctx)
-        _verify_sha(r, ctx)
+        if not _verify_sha(r, ctx, last=False):
+            # битый файл (обрыв, перегруз зеркала) — одна повторная попытка с нуля
+            _download_image(r, ctx)
+            _verify_sha(r, ctx)
         _unpack(r)
         _register_and_name(r, ctx.vm_name)
     _set_nat_only(r, ctx.vm_name)
