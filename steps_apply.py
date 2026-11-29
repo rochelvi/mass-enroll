@@ -267,7 +267,8 @@ pgrep -u ctf -f -- {pat} >/dev/null 2>&1 && echo STILL_RUNNING || echo "STALE_DL
                       "архив удалён, качаю заново")
 
 
-def _download_image(r: SSHRunner, ctx: ApplyCtx) -> None:
+def _download_image(r: SSHRunner, ctx: ApplyCtx) -> dict:
+    """Скачать архив. -> {"size": байт на диске, "total": Content-Length, "curl": хвост лога curl}."""
     url = shlex.quote(ctx.image_url)
     dldir = shlex.quote(DL_DIR)
     rcfile = f"{DL_DIR}/.dl_rc"
@@ -326,6 +327,13 @@ def _download_image(r: SSHRunner, ctx: ApplyCtx) -> None:
         # в лог — одна строка (без прогресс-бара)
         r.logger.note(
             f"загрузка образа: {_hsize(final)}, {_htime(elapsed)}, ср. {_hsize(avg)}/s")
+        dl = {"size": final, "total": total}
+    else:
+        dl = {"size": 0, "total": 0}
+    # предупреждения curl (ретраи, обрывы) — для разбора битого архива
+    log = r.sudo_as_ctf(f"grep -v '^[[:space:]]*$' {dldir}/.dl_log 2>/dev/null | tail -n 3 | tr '\\n' ' '")
+    dl["curl"] = log.stdout.strip()
+    return dl
 
 
 def _run_curl_download(r: SSHRunner, ctx: ApplyCtx, url: str, total: int,
@@ -382,23 +390,58 @@ def _run_curl_download(r: SSHRunner, ctx: ApplyCtx, url: str, total: int,
         time.sleep(2 if ctx.show_progress else 5)
 
 
-def _verify_sha(r: SSHRunner, ctx: ApplyCtx, *, last: bool = True) -> bool:
-    """Сверить sha256. При несовпадении архив удаляется; last=True -> StepFailed."""
+def _verify_sha(r: SSHRunner, ctx: ApplyCtx) -> str:
+    """Сверить sha256. -> "" если совпал, иначе фактическая sha256 (архив удалён)."""
     res = r.sudo_as_ctf(f"sha256sum {shlex.quote(ARCHIVE)} | awk '{{print $1}}'", timeout=600)
     if r.dry_run:
-        return True
-    actual = res.stdout.strip().lower()
+        return ""
+    actual = res.stdout.strip().lower() or "(не посчитана)"
     expected = ctx.image_sha256.strip().lower()
     if actual != expected:
         # не распаковывать: убрать архив
         r.sudo_as_ctf(f"rm -f {shlex.quote(ARCHIVE)}")
-        msg = f"sha256 не совпал (ожидалось {expected[:16]}…, получено {actual[:16]}…) — архив удалён"
-        if last:
-            raise StepFailed("vm", msg)
-        r.logger.note(f"ПРЕДУПРЕЖДЕНИЕ: {msg}; повторная загрузка с нуля")
-        return False
+        return actual
     r.logger.note("sha256 образа совпал")
-    return True
+    return ""
+
+
+def _describe_attempt(n: int, actual: str, dl: dict) -> str:
+    size, total = dl.get("size", 0), dl.get("total", 0)
+    if total and size != total:
+        sz = f"файл {size} из {total} байт — НЕДОКАЧАН/ЛИШНИЕ ДАННЫЕ"
+    elif total:
+        sz = f"размер верный ({size} байт) — содержимое повреждено"
+    else:
+        sz = f"файл {size} байт (зеркало не сообщило размер)"
+    s = f"попытка {n}: sha256 {actual}, {sz}"
+    if dl.get("curl"):
+        s += f", curl: {dl['curl'][:200]}"
+    return s
+
+
+def _download_and_verify(r: SSHRunner, ctx: ApplyCtx) -> None:
+    """Загрузка + sha256; при несовпадении — одна повторная загрузка с нуля, потом FAILED."""
+    expected = ctx.image_sha256.strip().lower()
+    attempts, hashes = [], []
+    for n in (1, 2):
+        dl = _download_image(r, ctx)
+        actual = _verify_sha(r, ctx)
+        if not actual:
+            if n == 2:
+                r.logger.note("со второй попытки архив скачался целым")
+            return
+        hashes.append(actual)
+        attempts.append(_describe_attempt(n, actual, dl))
+        if n == 1:
+            r.logger.note(f"ПРЕДУПРЕЖДЕНИЕ: sha256 не совпал, архив удалён, качаю заново с нуля "
+                          f"({attempts[0]})")
+    if hashes[0] == hashes[1]:
+        why = ("Обе попытки дали одинаковую sha256 — файл скачивается стабильно, значит на зеркале "
+               "лежит не тот архив или в --image-sha256 указана не та сумма.")
+    else:
+        why = "Попытки дали разные sha256 — файл портится при передаче (сеть/перегруз зеркала)."
+    raise StepFailed("vm", f"sha256 не совпал дважды, ожидалось {expected}. "
+                           + " | ".join(attempts) + ". " + why + " Архив удалён.")
 
 
 # Распаковщики по формату, в порядке предпочтения. Формат определяется по
@@ -556,11 +599,7 @@ def setup_vm(r: SSHRunner, ctx: ApplyCtx) -> bool:
     if not fresh:
         r.logger.note(f"ВМ {ctx.vm_name} уже есть у ctf — загрузка/распаковка/регистрация пропущены")
     else:
-        _download_image(r, ctx)
-        if not _verify_sha(r, ctx, last=False):
-            # битый файл (обрыв, перегруз зеркала) — одна повторная попытка с нуля
-            _download_image(r, ctx)
-            _verify_sha(r, ctx)
+        _download_and_verify(r, ctx)
         _unpack(r)
         _register_and_name(r, ctx.vm_name)
     _set_nat_only(r, ctx.vm_name)
