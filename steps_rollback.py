@@ -2,7 +2,9 @@
 
 Два режима:
 - по умолчанию (ТЗ): пользователь ctf удаляется вместе с домашним каталогом,
-  ВМ и ярлыком; золотой шаблон и файл состояния тоже удаляются;
+  ВМ и ярлыком; шаблон ~ctf и файл состояния тоже удаляются. Копия образа ВМ
+  (/var/lib/ctf-golden/vm) остаётся, чтобы следующий apply не качал образ;
+  --purge-image удаляет и её;
 - --keep-user: ctf не удаляется, а «выключается» — ВМ откатывается к снапшоту
   ctf-clean, домашняя папка заменяется золотым шаблоном, вход блокируется.
   Следующий apply включает пользователя обратно без повторной загрузки образа.
@@ -16,8 +18,8 @@ import json
 import shlex
 
 from ssh_runner import SSHRunner
-from steps_apply import (STATE_FILE, MODPROBE_FILE, GOLDEN_ROOT, StepFailed,
-                         reset_ctf_to_golden)
+from steps_apply import (STATE_FILE, MODPROBE_FILE, GOLDEN_ROOT, GOLDEN_HOME, GOLDEN_VM,
+                         StepFailed, reset_ctf_to_golden)
 
 
 def _read_backup(r: SSHRunner) -> dict:
@@ -41,7 +43,14 @@ lsmod | grep -q '^vboxnetflt' && echo LOADED || echo NOT_LOADED
         r.logger.note(f"bridged восстановлен: блокировка снята, модуль {res.stdout.strip()}")
 
 
-def _delete_user(r: SSHRunner) -> None:
+def _delete_user(r: SSHRunner, purge_image: bool) -> None:
+    if purge_image:
+        golden_cleanup = f"rm -rf {shlex.quote(GOLDEN_ROOT)}"
+    else:
+        # шаблон ~ctf привязан к удаляемому пользователю — apply соберёт новый;
+        # копия ВМ (vm/ + vm.sha256) остаётся: следующий apply возьмёт ВМ из неё
+        golden_cleanup = (f"rm -rf {shlex.quote(GOLDEN_HOME)} {shlex.quote(GOLDEN_ROOT + '/.vm-clean')}; "
+                          f"rm -rf {shlex.quote(GOLDEN_ROOT)}/.tmp.* {shlex.quote(GOLDEN_ROOT)}/.vmtmp.*")
     remove = f"""
 set -o pipefail
 if id ctf >/dev/null 2>&1; then
@@ -53,14 +62,20 @@ if id ctf >/dev/null 2>&1; then
   sleep 1
   deluser --remove-home ctf 2>/dev/null || userdel -r ctf 2>/dev/null || true
 fi
-# эталон больше не нужен — пользователя нет
-rm -rf {shlex.quote(GOLDEN_ROOT)}
+{golden_cleanup}
+if [ -d {shlex.quote(GOLDEN_VM)} ]; then echo "IMAGE_KEPT size=$(du -sh {shlex.quote(GOLDEN_VM)} | awk '{{print $1}}')"; fi
 if id ctf >/dev/null 2>&1; then echo STILL_EXISTS; else echo REMOVED; fi
 """
     res = r.sudo(remove, timeout=300)
     if not r.dry_run and "REMOVED" not in res.stdout:
         raise StepFailed("rollback", f"не удалось удалить пользователя ctf: {res.stdout.strip()[:200]}")
-    r.logger.note("пользователь ctf удалён вместе с домашним каталогом, ВМ, ярлыком и золотым шаблоном")
+    r.logger.note("пользователь ctf удалён вместе с домашним каталогом, ВМ, ярлыком и шаблоном ~ctf")
+    if "IMAGE_KEPT" in res.stdout:
+        size = res.stdout.split("size=", 1)[-1].split()[0]
+        r.logger.note(f"копия образа ВМ сохранена: {GOLDEN_VM} ({size}) — следующий apply не будет "
+                      f"качать образ; удалить: rollback --purge-image")
+    elif purge_image:
+        r.logger.note(f"копия образа ВМ удалена ({GOLDEN_ROOT} целиком)")
 
 
 def _disable_user(r: SSHRunner) -> None:
@@ -86,7 +101,8 @@ echo "SHELL=$(getent passwd ctf | cut -d: -f7)"
     r.logger.note("вход ctf заблокирован (пароль L, аккаунт истёк, shell nologin)")
 
 
-def rollback_host(r: SSHRunner, *, keep_user: bool = False, vm_name: str = "ctf-kali") -> None:
+def rollback_host(r: SSHRunner, *, keep_user: bool = False, vm_name: str = "ctf-kali",
+                  purge_image: bool = False) -> None:
     backup = _read_backup(r) if not r.dry_run else {"ctf_created_by_apply": True}
     created = bool(backup.get("ctf_created_by_apply"))
 
@@ -105,7 +121,7 @@ def rollback_host(r: SSHRunner, *, keep_user: bool = False, vm_name: str = "ctf-
             raise
         _disable_user(r)
     else:
-        _delete_user(r)
+        _delete_user(r, purge_image)
 
     # 3) файл состояния: при --keep-user он нужен следующему apply (флаг ctf_created_by_apply)
     if keep_user:

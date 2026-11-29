@@ -174,7 +174,8 @@ def process_host(host: str, mode: str, user: str, password: str,
             if not all_ok:
                 status = "FAILED"
         elif mode == "rollback":
-            rollback_host(r, keep_user=ctx.keep_user, vm_name=ctx.vm_name)
+            rollback_host(r, keep_user=ctx.keep_user, vm_name=ctx.vm_name,
+                          purge_image=ctx.purge_image)
     except StepFailed as e:
         status, failed_step = "FAILED", e.step
         logger.note(f"FAILED на шаге {e.step}: {e.detail}")
@@ -235,6 +236,9 @@ def build_parser() -> argparse.ArgumentParser:
             sp.add_argument("--keep-user", action="store_true",
                             help="не удалять ctf: откатить ВМ к снапшоту, ~ctf к золотому шаблону, "
                                  "заблокировать вход (следующий apply без загрузки образа)")
+            sp.add_argument("--purge-image", action="store_true",
+                            help="удалить и сохранённую копию образа ВМ (/var/lib/ctf-golden целиком); "
+                                 "без флага копия остаётся, и следующий apply не качает образ")
         if name == "apply":
             sp.add_argument("--reset-user", action="store_true",
                             help="перед раскаткой вернуть ~ctf и ВМ к золотому шаблону "
@@ -270,6 +274,8 @@ def main(argv=None) -> int:
         sys.exit("ОШИБКА: --image-url и --image-sha256 задаются вместе.")
     if getattr(args, "force_image", False) and not image_url:
         sys.exit("ОШИБКА: --force-image требует --image-url и --image-sha256 (новый образ).")
+    if getattr(args, "purge_image", False) and getattr(args, "keep_user", False):
+        sys.exit("ОШИБКА: --purge-image и --keep-user несовместимы (--keep-user сохраняет ВМ у ctf).")
 
     parallel = max(1, min(args.parallel, len(hosts)))
     show_progress = (parallel == 1)
@@ -282,6 +288,7 @@ def main(argv=None) -> int:
                    vm_resolution=getattr(args, "vm_resolution", None),
                    download_rate=getattr(args, "download_rate", None),
                    keep_user=getattr(args, "keep_user", False),
+                   purge_image=getattr(args, "purge_image", False),
                    reset_user=getattr(args, "reset_user", False),
                    force_image=getattr(args, "force_image", False))
 

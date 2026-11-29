@@ -33,6 +33,7 @@ SNAPSHOT_NAME = "ctf-clean"   # эталонное состояние ВМ дл�
 GOLDEN_ROOT = "/var/lib/ctf-golden"
 GOLDEN_HOME = f"{GOLDEN_ROOT}/home"   # золотой шаблон домашней папки ctf (без CTF-VM)
 GOLDEN_VM = f"{GOLDEN_ROOT}/vm"       # нетронутая копия ~ctf/CTF-VM (root, 700) — запасной эталон ВМ
+GOLDEN_VM_SHA = f"{GOLDEN_ROOT}/vm.sha256"  # sha256 архива, из которого сделана копия
 VM_DIRNAME = "CTF-VM"                 # каталог ВМ внутри ~ctf — чистится снапшотом, при сбое — копией
 
 
@@ -57,6 +58,7 @@ class ApplyCtx:
     vm_resolution: Optional[str] = None  # "ШxВ", напр. "1920x1080" — разрешение гостя
     download_rate: Optional[str] = None  # лимит скорости curl на хост, напр. "50M"
     keep_user: bool = False       # rollback: выключить ctf вместо удаления
+    purge_image: bool = False     # rollback: удалить и копию образа ВМ
     reset_user: bool = False      # apply: вернуть ~ctf и ВМ к золотому шаблону
     force_image: bool = False     # apply: снести ВМ/снапшот/шаблон и раскатать образ заново
 
@@ -599,14 +601,55 @@ def setup_vm(r: SSHRunner, ctx: ApplyCtx) -> bool:
     if not fresh:
         r.logger.note(f"ВМ {ctx.vm_name} уже есть у ctf — загрузка/распаковка/регистрация пропущены")
     else:
-        _download_and_verify(r, ctx)
-        _unpack(r)
+        if not _restore_vm_from_copy(r, ctx):
+            _download_and_verify(r, ctx)
+            _unpack(r)
         _register_and_name(r, ctx.vm_name)
     _set_nat_only(r, ctx.vm_name)
     _set_resources(r, ctx)
     _check_disk_types(r, ctx.vm_name)
     _ensure_clean_snapshot(r, ctx, fresh)
     return fresh
+
+
+_RESTORE_FROM_COPY = r"""
+set -o pipefail
+GV=__GOLDEN_VM__
+D=__CTF_HOME__/__VM_DIRNAME__
+want=__SHA__
+[ -d "$GV" ] && [ -n "$(find "$GV" -maxdepth 3 -name '*.vbox' -print -quit)" ] || { echo NO_COPY; exit 0; }
+have=$(cat __GOLDEN_VM_SHA__ 2>/dev/null | tr -d '[:space:]')
+[ "$have" = "$want" ] || { echo "COPY_OTHER_IMAGE=${have:-unknown}"; exit 0; }
+need=$(du -sk "$GV" | awk '{print $1}')
+mkdir -p __CTF_HOME__
+avail=$(df -Pk __CTF_HOME__ | awk 'NR==2{print $4}')
+[ "$need" -lt "$avail" ] || { echo "COPY_NO_SPACE need_kb=$need avail_kb=$avail"; exit 0; }
+rm -rf -- "$D"
+cp -a "$GV" "$D" || { rm -rf -- "$D"; echo COPY_FAILED; exit 0; }
+chown -R ctf:ctf "$D"
+echo "RESTORED_FROM_COPY size=$(du -sh "$D" | awk '{print $1}')"
+"""
+
+
+def _restore_vm_from_copy(r: SSHRunner, ctx: ApplyCtx) -> bool:
+    """Если на станции есть копия ВМ от того же образа (та же sha256) — взять её вместо загрузки."""
+    script = (_fill(_RESTORE_FROM_COPY, ctx.vm_name)
+              .replace("__SHA__", shlex.quote(ctx.image_sha256.strip().lower())))
+    res = r.sudo(script, timeout=3600)
+    if r.dry_run:
+        return False   # в dry-run показываем и путь с загрузкой
+    out = res.stdout.strip()
+    if "RESTORED_FROM_COPY" in out:
+        r.logger.note(f"ВМ взята из сохранённой копии {GOLDEN_VM} "
+                      f"({out.split('size=', 1)[-1]}) — образ не скачивался")
+        return True
+    if "COPY_OTHER_IMAGE" in out:
+        r.logger.note("копия ВМ на станции от другого образа (sha256 не совпадает) — качаю новый")
+    elif "COPY_NO_SPACE" in out:
+        r.logger.note(f"копия ВМ есть, но мало места для неё в /home ({out}) — качаю образ")
+    elif "COPY_FAILED" in out:
+        r.logger.note("ПРЕДУПРЕЖДЕНИЕ: копирование ВМ из копии не удалось — качаю образ")
+    return False
 
 
 # Типы дисков ВМ: snapshot restore очищает только диски типа normal.
@@ -946,7 +989,22 @@ M=__GOLDEN_ROOT__/.vm-clean
 clean=__CLEAN__
 [ -f "$M" ] && clean=1
 rm -f "$M"
-if [ -d "$GV" ]; then echo GOLDEN_VM_EXISTS; exit 0; fi
+# копия от другого (или неизвестного) образа, а у ctf сейчас заведомо чистая ВМ
+# текущего образа -> заменить; без чистой ВМ — копию от другого образа не трогаем
+tag=$(tr -d '[:space:]' < __GOLDEN_VM_SHA__ 2>/dev/null)
+if [ -d "$GV" ] && { [ -n "$tag" ] && [ "$tag" != __SHA__ ] || { [ -z "$tag" ] && [ "$clean" = 1 ]; }; }; then
+  if [ "$clean" = 1 ]; then
+    rm -rf -- "$GV" __GOLDEN_VM_SHA__; echo GOLDEN_VM_REPLACED_OLD
+  else
+    echo GOLDEN_VM_OTHER_IMAGE; exit 0
+  fi
+fi
+if [ -d "$GV" ]; then
+  # копии до этой версии без метки: это та ВМ, что сейчас стоит у ctf, а apply
+  # считает её текущим образом — помечаем текущей --image-sha256
+  [ -s __GOLDEN_VM_SHA__ ] || { printf '%s\n' __SHA__ > __GOLDEN_VM_SHA__; echo GOLDEN_VM_SHA_TAGGED; }
+  echo GOLDEN_VM_EXISTS; exit 0
+fi
 [ "$clean" = 1 ] || { echo GOLDEN_VM_SKIPPED_DIRTY; exit 0; }
 [ -d "$SRC" ] || { echo GOLDEN_VM_NO_SRC; exit 1; }
 st=$(sudo -u ctf -H VBoxManage showvminfo "$VM" --machinereadable 2>/dev/null | sed -n 's/^VMState="\(.*\)"/\1/p')
@@ -961,6 +1019,7 @@ cp -a "$SRC"/. "$tmp"/ || { rm -rf "$tmp"; echo GOLDEN_VM_COPY_FAILED; exit 1; }
 # логи ВМ в эталон не нужны
 find "$tmp" -type d -name Logs -prune -exec rm -rf -- {} + 2>/dev/null || true
 mv "$tmp" "$GV"
+printf '%s\n' __SHA__ > __GOLDEN_VM_SHA__
 echo "GOLDEN_VM_CREATED size=$(du -sh "$GV" | awk '{print $1}')"
 """
 
@@ -1027,6 +1086,7 @@ def _fill(template: str, vm_name: str = "") -> str:
     return (template
             .replace("__DISK_TYPES__", _DISK_TYPES_SH.strip().replace("__VBM__", "sudo -u ctf -H VBoxManage"))
             .replace("__GOLDEN_HOME__", shlex.quote(GOLDEN_HOME))
+            .replace("__GOLDEN_VM_SHA__", shlex.quote(GOLDEN_VM_SHA))
             .replace("__GOLDEN_VM__", shlex.quote(GOLDEN_VM))
             .replace("__GOLDEN_ROOT__", shlex.quote(GOLDEN_ROOT))
             .replace("__CTF_HOME__", shlex.quote(CTF_HOME))
@@ -1059,12 +1119,19 @@ def ensure_golden_vm(r: SSHRunner, ctx: ApplyCtx, vm_clean: bool) -> None:
     """
     if not (ctx.image_url and ctx.image_sha256):
         return
-    script = _fill(_GOLDEN_VM_CAPTURE, ctx.vm_name).replace("__CLEAN__", "1" if vm_clean else "0")
+    script = (_fill(_GOLDEN_VM_CAPTURE, ctx.vm_name)
+              .replace("__CLEAN__", "1" if vm_clean else "0")
+              .replace("__SHA__", shlex.quote(ctx.image_sha256.strip().lower())))
     res = r.sudo(script, timeout=3600)
     if r.dry_run:
         return
     out = res.stdout.strip()
-    if "GOLDEN_VM_EXISTS" in out:
+    if "GOLDEN_VM_REPLACED_OLD" in out:
+        r.logger.note("старая копия ВМ была от другого образа — удалена, сохраняю новую")
+    if "GOLDEN_VM_OTHER_IMAGE" in out:
+        r.logger.note("ПРЕДУПРЕЖДЕНИЕ: копия ВМ на станции от другого образа, а текущая ВМ уже "
+                      "использовалась — копия не обновлена (нужен --force-image)")
+    elif "GOLDEN_VM_EXISTS" in out:
         r.logger.note(f"копия ВМ уже есть: {GOLDEN_VM}")
     elif "GOLDEN_VM_CREATED" in out:
         r.logger.note(f"копия ВМ сохранена: {GOLDEN_VM} ({out.split('size=', 1)[-1]})")
